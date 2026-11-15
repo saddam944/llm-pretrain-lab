@@ -1,0 +1,4 @@
+.venv/
+stories.txt
+*.pt
+__pycache__/
