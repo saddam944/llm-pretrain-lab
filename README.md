@@ -1,4 +1,4 @@
-# 🇫🇮 Tiny Finnish LLM: Pretraining from Scratch on LUMI
+# Tiny LLM: Pretraining from Scratch
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-ROCm%20%7C%20CUDA-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
