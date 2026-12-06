@@ -1,3 +1,8 @@
-torch
-tokenizers
-datasets
+# On LUMI, torch (ROCm build) comes from `module load pytorch`; pip will see it is already installed.
+# On a laptop / Colab, pip installs the normal build.
+torch>=2.1
+tokenizers>=0.19
+datasets>=2.18
+transformers>=4.40
+huggingface_hub>=0.23
+safetensors

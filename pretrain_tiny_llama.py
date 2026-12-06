@@ -1,170 +1,281 @@
-"""Pretraining an LLM from scratch: a ~1M-parameter Llama-style model on CPU.
-Steps: data -> tokenizer -> model (RMSNorm, GQA+RoPE, SwiGLU, residuals, tied LM head)
-       -> next-token cross-entropy loss -> perplexity -> generate.
+"""Step 3 - Model: pre-train a small Llama-style decoder from scratch on Finnish Wikipedia.
+
+The model is transformers' LlamaForCausalLM (RMSNorm, grouped-query attention + RoPE, SwiGLU,
+pre-norm residuals, tied input/output embeddings), built from a config with random weights and
+trained with a plain PyTorch loop. Saving it in this format means the published model loads with
+AutoModelForCausalLM.from_pretrained(...).
+
+Runs on one AMD MI250X GCD on LUMI-G (ROCm PyTorch uses the "cuda" device name),
+an NVIDIA GPU (e.g. Colab), Apple MPS, or CPU.
+
+Quick local smoke test (a minute on a laptop):
+    python pretrain_tiny_llama.py --steps 20 --d 64 --layers 2 --heads 4 --kv-heads 2 --ffn 128 --batch 8
+
+Outputs
+    checkpoints/finnish-tiny-gpt/   model + tokenizer, ready for push_to_hub.py
+    results/model.json              settings, loss curve, perplexity, samples
+    results/train_log.csv           validation loss every --eval-every steps
 """
-import math, os, time
-import torch, torch.nn as nn, torch.nn.functional as F
-from datasets import load_dataset
-from tokenizers import ByteLevelBPETokenizer
+import argparse
+import contextlib
+import csv
+import json
+import math
+import random
+import time
+from pathlib import Path
 
-torch.manual_seed(0)
-dev = "cpu"
+import torch
+import torch.nn.functional as F
+from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
 
-# ---- config: small enough for a laptop CPU ----
-VOCAB, CTX = 4096, 128                 # vocabulary size, context length (tokens)
-D, LAYERS, HEADS, KV_HEADS = 128, 4, 4, 2   # 4 query heads share 2 key/value heads (GQA)
-STEPS, BATCH, LR = 1500, 32, 3e-3
+PROMPTS = ["Suomi on", "Helsinki on", "Talvella", "Suomen pääkaupunki on"]
+FACT_PROMPT, FACT_ANSWER = "Suomen pääkaupunki on", "Helsinki"  # used as a failure probe
 
-# ---- 1) Data: simple English stories ----
-if not os.path.exists("stories.txt"):
-    ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
-    with open("stories.txt", "w", encoding="utf-8") as f:
-        for i, row in enumerate(ds):
-            if i >= 20_000:
-                break
-            f.write(row["text"].replace("\n", " ").strip() + "\n")
 
-# ---- 2) Tokenizer: byte-level BPE, as in the tokenizer lab ----
-tok = ByteLevelBPETokenizer()
-tok.train(["stories.txt"], vocab_size=VOCAB, min_frequency=2, special_tokens=["<eos>"])
-EOS = tok.token_to_id("<eos>")
-lines = open("stories.txt", encoding="utf-8").read().splitlines()
-ids = [t for enc in tok.encode_batch(lines) for t in enc.ids + [EOS]]
-data = torch.tensor(ids)
-split = int(0.95 * len(data))
-train_data, val_data = data[:split], data[split:]
-print(f"{len(data):,} tokens  (train {split:,} / val {len(data) - split:,})")
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--data", default="data")
+    p.add_argument("--tokenizer", default="auto", help="path, or 'auto' = best one in results/tokenizers.json")
+    p.add_argument("--out", default="checkpoints/finnish-tiny-gpt")
+    p.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    # model
+    p.add_argument("--ctx", type=int, default=256)
+    p.add_argument("--d", type=int, default=384)
+    p.add_argument("--layers", type=int, default=6)
+    p.add_argument("--heads", type=int, default=6)
+    p.add_argument("--kv-heads", type=int, default=2)
+    p.add_argument("--ffn", type=int, default=1024)
+    # training
+    p.add_argument("--steps", type=int, default=3000)
+    p.add_argument("--batch", type=int, default=64)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--min-lr", type=float, default=1e-4)
+    p.add_argument("--warmup", type=int, default=200)
+    p.add_argument("--weight-decay", type=float, default=0.1)
+    p.add_argument("--eval-every", type=int, default=250)
+    p.add_argument("--eval-batches", type=int, default=20, help="validation batches for periodic evals")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--no-bf16", action="store_true", help="disable bfloat16 autocast on GPU")
+    return p.parse_args()
 
-def get_batch(d):
-    # No labels needed: the target is the input shifted one token to the left.
-    ix = torch.randint(len(d) - CTX - 1, (BATCH,))
-    x = torch.stack([d[i:i + CTX] for i in ix])
-    y = torch.stack([d[i + 1:i + CTX + 1] for i in ix])
-    return x.to(dev), y.to(dev)
 
-# ---- 3) Model: one Llama-style block, repeated LAYERS times ----
-class RMSNorm(nn.Module):           # replaces LayerNorm: rescale only, no mean subtraction
-    def __init__(self, d, eps=1e-6):
-        super().__init__(); self.eps, self.w = eps, nn.Parameter(torch.ones(d))
-    def forward(self, x):
-        return self.w * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+def set_seed(seed):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
-def rope(x, base=10_000):           # rotate pairs of dims by a position-dependent angle
-    T, hd = x.shape[-2], x.shape[-1]
-    freqs = 1.0 / base ** (torch.arange(0, hd, 2, device=x.device) / hd)
-    ang = torch.arange(T, device=x.device)[:, None] * freqs[None]      # (T, hd/2)
-    cos, sin = ang.cos(), ang.sin()
-    x1, x2 = x[..., 0::2], x[..., 1::2]
-    return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).flatten(-2)
 
-class Attention(nn.Module):         # causal self-attention with GQA + RoPE
-    def __init__(self):
-        super().__init__(); self.hd = D // HEADS
-        self.q = nn.Linear(D, HEADS * self.hd, bias=False)
-        self.kv = nn.Linear(D, 2 * KV_HEADS * self.hd, bias=False)  # fewer K/V heads
-        self.o = nn.Linear(D, D, bias=False)
-    def forward(self, x):
-        B, T, _ = x.shape
-        q = self.q(x).view(B, T, HEADS, self.hd).transpose(1, 2)            # (B,H,T,hd)
-        k, v = self.kv(x).view(B, T, 2, KV_HEADS, self.hd).permute(2, 0, 3, 1, 4)
-        q, k = rope(q), rope(k)                                             # positions
-        rep = HEADS // KV_HEADS                                             # share K/V
-        k, v = k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)         # no peeking ahead
-        return self.o(y.transpose(1, 2).reshape(B, T, D))
+def pick_device(name):
+    if name != "auto":
+        return name
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
 
-class SwiGLU(nn.Module):            # gated FFN, hidden ~2.7*d instead of ReLU with 4*d
-    def __init__(self, hidden=int(8 * D / 3)):
-        super().__init__()
-        self.gate = nn.Linear(D, hidden, bias=False)
-        self.up = nn.Linear(D, hidden, bias=False)
-        self.down = nn.Linear(hidden, D, bias=False)
-    def forward(self, x):
-        return self.down(F.silu(self.gate(x)) * self.up(x))
 
-class Block(nn.Module):             # pre-norm: normalise BEFORE each sub-layer, then add residual
-    def __init__(self):
-        super().__init__()
-        self.n1, self.attn, self.n2, self.ffn = RMSNorm(D), Attention(), RMSNorm(D), SwiGLU()
-    def forward(self, x):
-        x = x + self.attn(self.n1(x))    # residual 1
-        return x + self.ffn(self.n2(x))  # residual 2
+def resolve_tokenizer(arg):
+    if arg != "auto":
+        return arg
+    best = json.loads(Path("results/tokenizers.json").read_text(encoding="utf-8"))["best"]
+    return f"tokenizers/{best}"
 
-class TinyLlama(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.emb = nn.Embedding(VOCAB, D)                       # token embeddings
-        self.blocks = nn.ModuleList(Block() for _ in range(LAYERS))
-        self.norm = RMSNorm(D)                                  # final RMSNorm
-        self.head = nn.Linear(D, VOCAB, bias=False)             # LM head
-        self.head.weight = self.emb.weight                      # weight tying (like GPT-2)
-        for m in self.modules():
-            if isinstance(m, (nn.Linear, nn.Embedding)):
-                nn.init.normal_(m.weight, std=0.02)
-    def forward(self, idx, targets=None):
-        x = self.emb(idx)
-        for b in self.blocks:
-            x = b(x)
-        logits = self.head(self.norm(x))                        # scores over the whole vocab
-        loss = None
-        if targets is not None:  # cross-entropy vs true next token, averaged over all positions
-            loss = F.cross_entropy(logits.view(-1, VOCAB), targets.view(-1))
-        return logits, loss
 
-model = TinyLlama().to(dev)
-print(f"{sum(p.numel() for p in model.parameters()):,} parameters")
+def encode_file(tok, path):
+    """Whole file -> one long stream of token ids, articles separated by <eos>."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    ids = []
+    for enc in tok.backend_tokenizer.encode_batch(lines, add_special_tokens=False):
+        ids.extend(enc.ids)
+        ids.append(tok.eos_token_id)
+    return torch.tensor(ids, dtype=torch.int32)
+
+
+def get_batch(data, batch, ctx, gen, device):
+    # Target = input shifted one token to the left (next-token prediction).
+    ix = torch.randint(len(data) - ctx - 1, (batch,), generator=gen)
+    x = torch.stack([data[i:i + ctx] for i in ix]).long()
+    y = torch.stack([data[i + 1:i + ctx + 1] for i in ix]).long()
+    return x.to(device), y.to(device)
+
 
 @torch.no_grad()
-def next_token_probs(prompt, k=5):  # the slide's "The cat sat on the" -> P(next token)
+def evaluate(model, data, ctx, batch, device, amp, max_batches=None):
+    """Mean next-token loss over fixed, non-overlapping validation windows (deterministic)."""
     model.eval()
-    logits, _ = model(torch.tensor([tok.encode(prompt).ids], device=dev))
-    p = logits[0, -1].softmax(-1)
-    top = p.topk(k)
+    starts = torch.arange((len(data) - 1) // ctx) * ctx
+    if max_batches:
+        starts = starts[:max_batches * batch]
+    total, count = 0.0, 0
+    for i in range(0, len(starts), batch):
+        s = starts[i:i + batch]
+        x = torch.stack([data[j:j + ctx] for j in s]).long().to(device)
+        y = torch.stack([data[j + 1:j + ctx + 1] for j in s]).long().to(device)
+        with amp():
+            logits = model(input_ids=x).logits
+        total += F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), y.reshape(-1), reduction="sum").item()
+        count += y.numel()
     model.train()
-    return "  ".join(f"{tok.decode([i])!r}:{v:.2f}" for v, i in zip(top.values.tolist(), top.indices.tolist()))
+    return total / count
+
 
 @torch.no_grad()
-def eval_loss(iters=20):
+def generate(model, tok, prompt, device, sample=True, n=60):
     model.eval()
-    l = sum(model(*get_batch(val_data))[1].item() for _ in range(iters)) / iters
+    enc = tok(prompt, return_tensors="pt")
+    out = model.generate(
+        input_ids=enc["input_ids"].to(device),
+        attention_mask=enc["attention_mask"].to(device),
+        max_new_tokens=n,
+        do_sample=sample,
+        temperature=0.8 if sample else None,
+        top_k=50 if sample else None,
+        pad_token_id=tok.pad_token_id,
+        eos_token_id=tok.eos_token_id,
+    )
     model.train()
-    return l
+    return tok.decode(out[0], skip_special_tokens=True)
 
-@torch.no_grad()
-def generate(prompt, n=60, temp=0.8):
-    model.eval()
-    idx = torch.tensor([tok.encode(prompt).ids], device=dev)
-    for _ in range(n):
-        logits, _ = model(idx[:, -CTX:])
-        nxt = torch.multinomial((logits[0, -1] / temp).softmax(-1), 1)
-        if nxt.item() == EOS:
+
+def repeated_trigram_pct(text):
+    """Share of word 3-grams that already appeared earlier: a simple repetition measure."""
+    w = text.split()
+    grams = [tuple(w[i:i + 3]) for i in range(len(w) - 2)]
+    return round(100 * (1 - len(set(grams)) / len(grams)), 1) if grams else 0.0
+
+
+def main():
+    a = parse_args()
+    set_seed(a.seed)
+    device = pick_device(a.device)
+    use_bf16 = device == "cuda" and not a.no_bf16
+    amp = (lambda: torch.autocast("cuda", dtype=torch.bfloat16)) if use_bf16 else contextlib.nullcontext
+    device_name = torch.cuda.get_device_name(0) if device == "cuda" else device
+    print(f"device: {device_name}  bf16: {use_bf16}")
+
+    # ---- data ----
+    tok_path = resolve_tokenizer(a.tokenizer)
+    tok = AutoTokenizer.from_pretrained(tok_path)
+    tok.model_max_length = a.ctx
+    train_data = encode_file(tok, Path(a.data) / "train.txt")
+    val_data = encode_file(tok, Path(a.data) / "val.txt")
+    print(f"tokenizer {tok_path}: train {len(train_data):,} tokens / val {len(val_data):,} tokens")
+
+    # ---- model ----
+    config = LlamaConfig(
+        vocab_size=len(tok),
+        hidden_size=a.d,
+        intermediate_size=a.ffn,
+        num_hidden_layers=a.layers,
+        num_attention_heads=a.heads,
+        num_key_value_heads=a.kv_heads,
+        max_position_embeddings=a.ctx,
+        rms_norm_eps=1e-6,
+        rope_theta=10_000.0,
+        initializer_range=0.02,
+        tie_word_embeddings=True,
+        bos_token_id=None,
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    model = LlamaForCausalLM(config).to(device)
+    n_params = sum(p.numel() for p in model.parameters())  # tied weights counted once
+    print(f"{n_params:,} parameters")
+
+    # No weight decay on norms (1-D params); decay on matrices and embeddings.
+    params = [p for p in model.parameters() if p.requires_grad]
+    groups = [{"params": [p for p in params if p.dim() >= 2], "weight_decay": a.weight_decay},
+              {"params": [p for p in params if p.dim() < 2], "weight_decay": 0.0}]
+    opt = torch.optim.AdamW(groups, lr=a.lr, betas=(0.9, 0.95))
+
+    def lr_at(step):  # linear warmup, then cosine decay to min_lr
+        if step < a.warmup:
+            return a.lr * (step + 1) / a.warmup
+        progress = (step - a.warmup) / max(1, a.steps - a.warmup)
+        return a.min_lr + 0.5 * (a.lr - a.min_lr) * (1 + math.cos(math.pi * progress))
+
+    # ---- training ----
+    gen = torch.Generator().manual_seed(a.seed)
+    curve = []
+    Path("results").mkdir(exist_ok=True)
+    log = open("results/train_log.csv", "w", newline="")
+    writer = csv.writer(log)
+    writer.writerow(["step", "train_loss", "val_loss", "perplexity", "lr", "seconds"])
+    t0, train_loss = time.time(), float("nan")
+    model.train()
+    for step in range(a.steps + 1):
+        if step % a.eval_every == 0 or step == a.steps:
+            vl = evaluate(model, val_data, a.ctx, a.batch, device, amp, a.eval_batches)
+            row = {"step": step, "val_loss": round(vl, 4), "perplexity": round(math.exp(vl), 2)}
+            curve.append(row)
+            writer.writerow([step, round(train_loss, 4), row["val_loss"], row["perplexity"],
+                             f"{lr_at(step):.2e}", round(time.time() - t0)])
+            log.flush()
+            print(f"step {step:5d} | train {train_loss:.3f} | val {vl:.3f} | ppl {math.exp(vl):9.1f} | {time.time() - t0:5.0f}s")
+        if step == a.steps:
             break
-        idx = torch.cat([idx, nxt[None]], 1)
-    model.train()
-    return tok.decode(idx[0].tolist())
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step)
+        x, y = get_batch(train_data, a.batch, a.ctx, gen, device)
+        with amp():
+            logits = model(input_ids=x).logits
+        loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), y.reshape(-1))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        train_loss = loss.item()
+    log.close()
+    train_seconds = time.time() - t0
 
-PROMPT = "The cat sat on the"
-print("before training:", next_token_probs(PROMPT))
+    # ---- final evaluation on the whole held-out set ----
+    final = evaluate(model, val_data, a.ctx, a.batch, device, amp)
+    print(f"final held-out loss {final:.4f}  perplexity {math.exp(final):.2f}")
 
-# ---- 4) Training loop: AdamW, warmup + cosine decay ----
-opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=0.1)
-lr_at = lambda s: LR * min(1, (s + 1) / 100) * 0.5 * (1 + math.cos(math.pi * s / STEPS))
-t0 = time.time()
-for step in range(STEPS + 1):
-    if step % 100 == 0:   # perplexity = exp(loss): starts near VOCAB, should fall a lot
-        vl = eval_loss()
-        print(f"step {step:5d} | val loss {vl:.3f} | perplexity {math.exp(vl):8.1f} | {time.time() - t0:5.0f}s")
-    if step == STEPS:
-        break
-    for g in opt.param_groups:
-        g["lr"] = lr_at(step)
-    _, loss = model(*get_batch(train_data))
-    opt.zero_grad(set_to_none=True)
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    opt.step()
+    # ---- samples + failure probes ----
+    set_seed(a.seed)
+    samples = [{"prompt": pr, "text": generate(model, tok, pr, device)} for pr in PROMPTS]
+    greedy = generate(model, tok, "Suomi on", device, sample=False, n=80)
+    fact = next(s["text"] for s in samples if s["prompt"] == FACT_PROMPT)
+    for s in samples:
+        print(f"\n[{s['prompt']}] {s['text']}")
+    print(f"\n[greedy] {greedy}")
 
-# ---- 5) Results ----
-print("\nafter training: ", next_token_probs(PROMPT))
-print("\nsample:", generate("Once upon a time"))
-torch.save(model.state_dict(), "tiny_llama.pt")
+    # ---- save ----
+    out = Path(a.out)
+    model.save_pretrained(out, safe_serialization=True)
+    tok.save_pretrained(out)  # model repo is self-contained
+
+    tokens_seen = a.steps * a.batch * a.ctx
+    result = {
+        "tokenizer": tok_path,
+        "seed": a.seed,
+        "device": device_name,
+        "bf16": use_bf16,
+        "parameters": n_params,
+        "model": {"vocab_size": len(tok), "context_length": a.ctx, "hidden_size": a.d,
+                  "layers": a.layers, "heads": a.heads, "kv_heads": a.kv_heads, "ffn_hidden": a.ffn},
+        "training": {"steps": a.steps, "batch": a.batch, "lr": a.lr, "min_lr": a.min_lr,
+                     "warmup": a.warmup, "weight_decay": a.weight_decay, "betas": [0.9, 0.95],
+                     "grad_clip": 1.0, "tokens_seen": tokens_seen,
+                     "train_tokens": len(train_data), "val_tokens": len(val_data),
+                     "epochs": round(tokens_seen / len(train_data), 2),
+                     "seconds": round(train_seconds), "gpu_hours": round(train_seconds / 3600, 3)},
+        "curve": curve,
+        "final": {"val_loss": round(final, 4), "perplexity": round(math.exp(final), 2)},
+        "samples": samples,
+        "failures": {
+            "fact_prompt": FACT_PROMPT, "fact_expected": FACT_ANSWER, "fact_output": fact,
+            "fact_correct": FACT_ANSWER.lower() in fact[len(FACT_PROMPT):].lower(),
+            "greedy_prompt": "Suomi on", "greedy_output": greedy,
+            "greedy_repeated_trigrams_pct": repeated_trigram_pct(greedy),
+        },
+    }
+    Path("results/model.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nsaved model to {out}/ and results to results/model.json")
+
+
+if __name__ == "__main__":
+    main()

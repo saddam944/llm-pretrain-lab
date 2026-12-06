@@ -2,3 +2,10 @@
 stories.txt
 *.pt
 __pycache__/
+data/
+tokenizers/
+checkpoints/
+staging/
+logs/
+hf_cache/
+.DS_Store
