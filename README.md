@@ -10,7 +10,7 @@ This repository builds a complete Finnish language-modelling pipeline from scrat
 
 1. Collect and clean **20,000 Finnish Wikipedia articles**.
 2. Train two tokenizers, **byte-level BPE** and **Unigram**, and compare them on Finnish case endings and compounds.
-3. Pre-train a **~15.6M-parameter Llama-style model** with the better tokenizer, on one AMD MI250X GPU on the [LUMI supercomputer](https://www.lumi-supercomputer.eu/).
+3. Pre-train a **~15.6M-parameter Llama-style model** with the better tokenizer, on one AMD MI250X GPU.
 4. Publish the tokenizer and model on Hugging Face, each with a model card.
 
 The pipeline is small enough to also run on a laptop or Google Colab.
